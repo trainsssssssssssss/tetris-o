@@ -1,0 +1,317 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<title>MAIN TETRIS (Stable WebGL)</title>
+
+<style>
+body { margin:0; background:black; overflow:hidden; }
+canvas { display:block; margin:0 auto; }
+#ui { position:fixed; top:10px; left:10px; color:white; }
+</style>
+</head>
+
+<body>
+
+<div id="ui">
+<button onclick="start()">Start</button>
+<div id="score">0</div>
+<div id="status">loading...</div>
+</div>
+
+<canvas id="gl"></canvas>
+
+<script>
+const canvas = document.getElementById("gl");
+canvas.width = window.innerWidth;
+canvas.height = window.innerHeight;
+
+const gl = canvas.getContext("webgl");
+if(!gl) alert("WebGL not supported");
+
+gl.viewport(0,0,canvas.width,canvas.height);
+
+/* =========================
+   SHADER (SAFE FULLSCREEN)
+========================= */
+
+const vert = `
+attribute vec2 pos;
+void main(){
+gl_Position = vec4(pos,0.0,1.0);
+}
+`;
+
+const frag = `
+precision mediump float;
+
+uniform vec2 resolution;
+uniform float time;
+
+/* grid texture input from CPU */
+uniform sampler2D tex;
+
+void main(){
+
+vec2 uv = gl_FragCoord.xy / resolution;
+
+/* background grid */
+vec2 g = fract(uv * 10.0);
+float line = step(0.97,g.x) + step(0.97,g.y);
+
+/* sample tetris texture */
+vec3 tetris = texture2D(tex, uv).rgb;
+
+/* combine */
+vec3 col = vec3(0.02) + line * 0.15 + tetris;
+
+gl_FragColor = vec4(col,1.0);
+}
+`;
+
+/* =========================
+   SAFE COMPILER
+========================= */
+
+function compile(type,src){
+const s = gl.createShader(type);
+gl.shaderSource(s,src);
+gl.compileShader(s);
+
+if(!gl.getShaderParameter(s,gl.COMPILE_STATUS)){
+console.error(gl.getShaderInfoLog(s));
+document.getElementById("status").innerText="shader error";
+}
+
+return s;
+}
+
+const prog = gl.createProgram();
+gl.attachShader(prog,compile(gl.VERTEX_SHADER,vert));
+gl.attachShader(prog,compile(gl.FRAGMENT_SHADER,frag));
+gl.linkProgram(prog);
+
+if(!gl.getProgramParameter(prog,gl.LINK_STATUS)){
+console.error(gl.getProgramInfoLog(prog));
+}
+
+gl.useProgram(prog);
+
+/* =========================
+   ATTRIBUTES
+========================= */
+
+const posLoc = gl.getAttribLocation(prog,"pos");
+const resLoc = gl.getUniformLocation(prog,"resolution");
+const timeLoc = gl.getUniformLocation(prog,"time");
+const texLoc = gl.getUniformLocation(prog,"tex");
+
+gl.enableVertexAttribArray(posLoc);
+
+gl.uniform2f(resLoc,canvas.width,canvas.height);
+
+/* =========================
+   FULLSCREEN TRIANGLE
+========================= */
+
+const buffer = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER,buffer);
+
+gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([
+-1,-1,
+ 3,-1,
+-1, 3
+]),gl.STATIC_DRAW);
+
+/* =========================
+   CPU TETRIS GRID
+========================= */
+
+const COLS=10, ROWS=20;
+let board, piece, running=false, score=0, last=0;
+
+const shapes={
+I:[[1,1,1,1]],
+O:[[1,1],[1,1]],
+T:[[0,1,0],[1,1,1]],
+S:[[0,1,1],[1,1,0]],
+Z:[[1,1,0],[0,1,1]],
+J:[[1,0,0],[1,1,1]],
+L:[[0,0,1],[1,1,1]]
+};
+
+function newBoard(){
+return Array.from({length:ROWS},()=>Array(COLS).fill(0));
+}
+
+function spawn(){
+let k=Object.keys(shapes);
+let t=k[Math.random()*k.length|0];
+return {type:t,shape:shapes[t],x:3,y:0};
+}
+
+function start(){
+board=newBoard();
+piece=spawn();
+score=0;
+running=true;
+document.getElementById("status").innerText="running";
+}
+
+/* =========================
+   COLLISION
+========================= */
+
+function collide(dx,dy){
+return piece.shape.some((r,y)=>r.some((v,x)=>{
+if(!v) return false;
+let nx=piece.x+x+dx;
+let ny=piece.y+y+dy;
+return nx<0||nx>=COLS||ny>=ROWS||(ny>=0&&board[ny][nx]);
+}));
+}
+
+/* =========================
+   MERGE + CLEAR
+========================= */
+
+function merge(){
+piece.shape.forEach((r,y)=>{
+r.forEach((v,x)=>{
+if(v) board[piece.y+y][piece.x+x]=1;
+});
+});
+}
+
+function clearLines(){
+for(let y=ROWS-1;y>=0;y--){
+if(board[y].every(v=>v)){
+board.splice(y,1);
+board.unshift(Array(COLS).fill(0));
+score+=100;
+y++;
+}
+}
+}
+
+function lock(){
+merge();
+clearLines();
+piece=spawn();
+if(collide(0,0)) start();
+}
+
+/* =========================
+   INPUT
+========================= */
+
+document.addEventListener("keydown",e=>{
+if(!running) return;
+
+if(e.key==="ArrowLeft"&&!collide(-1,0)) piece.x--;
+if(e.key==="ArrowRight"&&!collide(1,0)) piece.x++;
+if(e.key==="ArrowDown"&&!collide(0,1)) piece.y++;
+
+if(e.key==="ArrowUp"){
+let r=piece.shape[0].map((_,i)=>piece.shape.map(r=>r[i]).reverse());
+if(!collide(0,0,r)) piece.shape=r;
+}
+});
+
+/* =========================
+   CPU → TEXTURE
+========================= */
+
+const tex = gl.createTexture();
+gl.bindTexture(gl.TEXTURE_2D,tex);
+gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,COLS,ROWS,0,gl.RGBA,gl.UNSIGNED_BYTE,null);
+gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);
+
+/* =========================
+   UPDATE TEXTURE
+========================= */
+
+function updateTexture(){
+
+let data = new Uint8Array(COLS*ROWS*4);
+
+for(let y=0;y<ROWS;y++){
+for(let x=0;x<COLS;x++){
+let i=(y*COLS+x)*4;
+
+let v = board[y][x];
+
+data[i]=v?0:0;
+data[i+1]=v?255:0;
+data[i+2]=v?255:0;
+data[i+3]=255;
+}
+}
+
+/* draw piece */
+piece.shape.forEach((r,y)=>{
+r.forEach((v,x)=>{
+if(v){
+let px=piece.x+x;
+let py=piece.y+y;
+let i=(py*COLS+px)*4;
+data[i]=255;
+data[i+1]=255;
+data[i+2]=0;
+data[i+3]=255;
+}
+});
+});
+
+gl.bindTexture(gl.TEXTURE_2D,tex);
+gl.texSubImage2D(gl.TEXTURE_2D,0,0,0,COLS,ROWS,gl.RGBA,gl.UNSIGNED_BYTE,data);
+}
+
+/* =========================
+   RENDER
+========================= */
+
+function render(){
+
+updateTexture();
+
+gl.clear(gl.COLOR_BUFFER_BIT);
+
+gl.uniform1f(timeLoc,performance.now()*0.001);
+
+gl.activeTexture(gl.TEXTURE0);
+gl.bindTexture(gl.TEXTURE_2D,tex);
+gl.uniform1i(texLoc,0);
+
+gl.vertexAttribPointer(posLoc,2,gl.FLOAT,false,0,0);
+
+gl.drawArrays(gl.TRIANGLES,0,3);
+
+document.getElementById("score").innerText=score;
+}
+
+/* =========================
+   LOOP
+========================= */
+
+function loop(t=0){
+
+if(running){
+if(t-last>500){
+if(!collide(0,1)) piece.y++;
+else lock();
+last=t;
+}
+
+render();
+}
+
+requestAnimationFrame(loop);
+}
+
+start();
+loop();
+</script>
+
+</body>
+</html>
